@@ -1,6 +1,6 @@
 # LLM Inference Sprint 2026 — High-Throughput Serving on 2× T4 GPUs
 
-Optimizing [`Qwen/Qwen2.5-1.5B-Instruct`](https://huggingface.co/OpenVINO/Qwen2.5-1.5B-Instruct-int8-ov/blob/main/config.json) from a **29.4 tok/s** single-request Hugging Face baseline to **627.1 tok/s (`20.90×`, exact FP16)** and **768.0 tok/s (`25.60×`, AWQ Int4)** on Kaggle **2× NVIDIA Tesla T4 (16 GB)** while meeting strict latency (`p99 TTFT <= 1.5 s`) and accuracy guardrails.
+Optimizing [`Qwen/Qwen2.5-1.5B-Instruct`](https://huggingface.co/OpenVINO/Qwen2.5-1.5B-Instruct-int8-ov/blob/main/config.json) from a **29.4 tok/s** single-request Hugging Face baseline to **627.1 tok/s (`20.90×`, exact FP16 `TP=2`)** and **768.0 tok/s (`25.60×`, AWQ Int4 `DP=2`)** on Kaggle **2× NVIDIA Tesla T4 (16 GB)** while meeting strict latency (`p99 TTFT <= 1.5 s`) and accuracy guardrails.
 
 ## 1. Problem Statement
 
@@ -19,12 +19,14 @@ A support chatbot running `Qwen/Qwen2.5-1.5B-Instruct` via plain Hugging Face `g
 
 ## 2. Solution Overview
 
-We replaced Hugging Face `generate()` with pinned **`vllm==0.34.0`** (continuous batching, PagedAttention, `TRITON_ATTN` backend for Turing), tuned memory/scheduler flags one variable at a time, and scaled across both T4 GPUs.
+We replaced Hugging Face `generate()` with pinned **`vllm==0.34.0`** (continuous batching, PagedAttention, `TRITON_ATTN` backend for Turing), tuned memory and scheduler flags one variable at a time, and scaled across both T4 GPUs.
 
-| Submission Option | Serve Command Highlights | Output `tok/s` | Score (`÷ 30`) | `ttft_p99` (`<= 1.5 s`) | `tpot_p50` | Quality Profile |
+In **Section 3** of the notebook, two separate submission cells benchmark and write `submission.csv` sequentially (the second cell compares its 200 test answers against the first cell's FP16 reference before overwriting `submission.csv`):
+
+| Section 3 Cell | Serve Command Highlights | Output `tok/s` | Score (`÷ 30`) | `ttft_p99` (`<= 1.5 s`) | `tpot_p50` | Quality Profile |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Default (Exact FP16 `TP=2`)** | `--dtype half --enable-prefix-caching --max-num-batched-tokens 512 --max-num-seqs 32 --tensor-parallel-size 2` | **627.1** | **20.90×** | **1.477 s** (PASS) | `44.7 ms` | **Zero accuracy drift** (exact FP16 weights) |
-| **High-Speed (`AWQ DP=2`)** | `Qwen2.5-1.5B-Instruct-AWQ --dtype half --gpu-memory-utilization 0.88 --enable-prefix-caching --max-num-batched-tokens 2048 --max-num-seqs 32 --data-parallel-size 2` | **768.0** | **25.60×** | **1.224 s** (PASS) | `35.2 ms` | `dev_acc = 0.50`; `0.510` exact agreement with FP16 on 200 test questions |
+| **Cell 1 — Exact FP16 `TP=2`** | `--dtype half --enable-prefix-caching --max-num-batched-tokens 512 --max-num-seqs 32 --tensor-parallel-size 2` | **627.1** | **20.90×** | **1.477 s** (PASS) | `44.7 ms` | **Zero accuracy drift** (exact FP16 weights) |
+| **Cell 2 — AWQ Int4 `DP=2`** *(with automatic `AWQ TP=2` fallback if TTFT > 1.5 s)* | `Qwen2.5-1.5B-Instruct-AWQ --dtype half --gpu-memory-utilization 0.88 --enable-prefix-caching --max-num-batched-tokens 2048 --max-num-seqs 32 --data-parallel-size 2` | **768.0** | **25.60×** | **1.224 s** (PASS) | `35.2 ms` | `dev_acc = 0.50`; `0.510` exact agreement with FP16 on 200 test questions |
 
 ---
 
@@ -48,45 +50,46 @@ Every experiment changed one lever at a time on the same `bench.py` harness:
 | **2.7** | Concurrency sweep (`c=1→64`) | 1–64 | `97.5 → 607.7` | — | `0.246 → 4.896 s` | `8.9 → 46.7 ms` | `~25.1 GiB` | — | **Knee at `c=32`** (`606 tok/s, 1.419 s`); `c=64` adds +0.3% tok/s, 3.45× TTFT |
 
 ### Top Quantitative Findings
-1. **Prefix caching is the single highest-ROI lever on shared-prompt workloads:** Turning it off dropped throughput **3.42×** (`378.2 → 110.5 tok/s`), inflated `ttft_p99` **7.7×** (`2.185 → 16.808 s`), and degraded `tpot_p50` **3.6×** (`74.5 → 268.7 ms`) because redundant 1,436-token prefills starved decode steps.
-2. **Single-T4 cannot clear `ttft_p99 <= 1.5 s` at `c=32`:** Even after prefix caching, `--max-num-seqs 32`, and 4-bit AWQ, a single T4 stalled at `ttft_p99 = 2.16–2.31 s`. Scaling to **2× T4** was required to cross the `1.5 s` SLO (`1.22–1.48 s`).
-3. **Throughput–latency knee sits cleanly at `c = 32`:** On FP16 `TP=2`, scaling `c=1 → 32` delivers **6.2×** higher throughput (`97.5 → 606.0 tok/s`) within SLO (`1.419 s`). Pushing to `c=64` gains only **+0.3%** throughput (`607.7 tok/s`) while blowing up `ttft_p99` **3.45×** (`4.896 s`).
-4. **Hardware math matched reality closely:** Back-of-the-envelope predictions (`3.08 GB` FP16 weights, `28 KiB/tok` KV cache, `97–104 tok/s` batch-1 bandwidth ceiling, `~330–345k` KV tokens) aligned tightly with measured vLLM logs (`97.5–99.7 tok/s` at `c=1`, `309,248` FP16 KV tokens after ~1 GiB CUDA-graph/workspace overhead).
+1. **Prefix caching is the highest-ROI lever on shared-prompt workloads:** Turning it off dropped throughput **3.42×** (`378.2 → 110.5 tok/s`), inflated `ttft_p99` **7.7×** (`2.185 → 16.808 s`), and degraded `tpot_p50` **3.6×** (`74.5 → 268.7 ms`) because redundant 1,436-token prefills starved decode steps.
+2. **A single T4 cannot clear `ttft_p99 <= 1.5 s` at `c=32`:** Even with prefix caching, `--max-num-seqs 32`, and 4-bit AWQ, one T4 plateaued at `ttft_p99 = 2.16–2.31 s`. Scaling to **2× T4** was required to pass the `1.5 s` SLO (`1.22–1.48 s`).
+3. **Throughput–latency knee sits cleanly at `c = 32`:** On FP16 `TP=2`, scaling `c=1 → 32` delivers **6.2×** higher throughput (`97.5 → 606.0 tok/s`) within SLO (`1.419 s`). Pushing to `c=64` adds only **+0.3%** throughput (`607.7 tok/s`) while blowing up `ttft_p99` **3.45×** (`4.896 s`).
+4. **Prefill vs. decode bottleneck split:** 4-bit AWQ/GPTQ (`MarlinLinearKernel`) improved bandwidth-bound decode (`+12.7%` tok/s, `+29%` KV capacity), while compute-bound prefill (`ttft_p99`) stayed flat due to INT4→FP16 dequantization overhead.
 
 ---
 
 ## 4. Key Engineering Decisions
 
-* **Why Exact FP16 `TP=2` is the Safe Default (with an AWQ `DP=2` Toggle):**
-  * Small math models (1.5B) are fragile under 4-bit quantization. Although both AWQ and GPTQ scored `0.50` on the 50-question DEV set, **GPTQ-Int4 drifted on arithmetic answers in the 200-question test set and scored `0` on the leaderboard**.
-  * AWQ Int4 + `DP=2` + `mbt=2048` delivered our fastest verified run (**`768.0 tok/s = 25.60×`**, `ttft_p99 = 1.224 s`), but matched FP16 on `51.0%` of the 200 test questions. Keeping **FP16 `TP=2` (`20.90×`)** as the default eliminates accuracy-gate risk while providing a single boolean (`USE_AWQ = True`) to switch if AWQ clears the leaderboard accuracy check.
+* **Two-Stage Submission Verification (Exact FP16 `TP=2` vs. AWQ Int4 `DP=2`):**
+  * Small 1.5B math models are sensitive to 4-bit quantization: both AWQ and GPTQ scored `0.50` on the 50-question DEV set, yet **GPTQ-Int4 drifted on the hidden 200-question test set and scored `0` on the leaderboard**.
+  * Section 3 runs exact **FP16 `TP=2` (`627.1 tok/s = 20.90×`, `ttft_p99 = 1.477 s`)** first to produce a zero-drift reference `submission.csv`, then runs **AWQ `DP=2` + `mbt=2048` (`768.0 tok/s = 25.60×`, `ttft_p99 = 1.224 s`)** with an automatic `AWQ TP=2` TTFT fallback and computes direct answer agreement (`0.510`) against FP16. Keep only the FP16 cell if you want guaranteed accuracy; keep the AWQ cell if AWQ clears the leaderboard accuracy guard.
 * **Why `TP=2` Won in FP16 (`mbt=512`), While `DP=2` Won in AWQ (`mbt=2048`):**
-  * Under FP16 with `mbt=512`, `TP=2` unified all 32 requests into one balanced batch and halved per-request prefill latency (`626.0` vs `584.7 tok/s`).
-  * Under AWQ with `mbt=2048`, 4-bit weights were already fast enough per GPU that removing PCIe Gen3 all-reduce overhead via `DP=2` (2 independent replicas handling ~16 reqs each) unlocked `768.0 tok/s` and cut `ttft_p99` to `1.224 s`.
+  * Under FP16 with `mbt=512`, `TP=2` unified all 32 requests into one balanced batch and halved single-request prefill latency (`626.0` vs `584.7 tok/s`).
+  * Under AWQ with `mbt=2048`, 4-bit weights were already fast enough per GPU that eliminating PCIe Gen3 all-reduce overhead via `DP=2` (2 independent replicas handling ~16 reqs each) unlocked `768.0 tok/s` and cut `ttft_p99` to `1.224 s`.
 * **Why Speculative Decoding Was Rejected:**
-  * At `c=1`, `Qwen2.5-0.5B` is one-third the size of `1.5B` (and FP16 vs. AWQ target), so 3 draft passes cost more than they saved (`59.6` vs `99.7 tok/s`); n-gram matching only achieved `3–5%` acceptance on chat/math. At `c=32`, the GPU is already compute-saturated, cutting throughput by 43–51%.
+  * At `c=1`, `Qwen2.5-0.5B` is one-third the size of `1.5B` (and FP16 vs. AWQ target), so 3 draft passes cost more than they saved (`59.6` vs `99.7 tok/s`); n-gram matching only reached `3–5%` acceptance on chat/math. At `c=32`, the GPU is already compute-saturated, cutting throughput by 43–51%.
 * **Operational Hygiene on Shared Kaggle GPUs:**
-  * Case-sensitive `pkill -f vllm` missed uppercase `VLLM::EngineCore` worker processes, leaving zombie VRAM allocations that caused OOMs across consecutive runs. Every multi-GPU and submission cell now runs `!pkill -9 -i -f "vllm" || true` before server startup.
+  * Case-sensitive `pkill -f vllm` missed uppercase `VLLM::EngineCore` worker processes, leaving zombie VRAM allocations that caused OOMs across consecutive runs. Multi-GPU and submission cells run `!pkill -9 -i -f "vllm" || true` before server startup.
 
 ---
 
 ## 5. Production Scaling (70B at 100× Traffic) & Incident Response
 
-The notebook also documents two production-readiness designs grounded in our benchmark measurements:
+Sections 4 and 5 of the notebook document two production-readiness designs grounded in these benchmark measurements:
 
 * **70B Scaling Memo ([`Llama-3.1-70B-Instruct`](https://huggingface.co/nvidia/Llama-3.1-Nemotron-70B-Instruct-HF/blob/main/config.json) on [NVIDIA H100 80 GB SXM](https://getdeploying.com/gpus/nvidia-h100-vs-nvidia-t4g)):**
-  * **Per-replica design:** **2× H100 80 GB SXM (`TP=2` over 900 GB/s NVLink)** with **FP8 weights (`70.6 GB`) + FP8 KV cache (`160 KiB/tok`)**, leaving `~60 GB` for KV (~136 full-context sequences worst-case, **750–1,200+** with prefix caching).
-  * **Fleet sizing for 100× traffic (`~40,000–60,000 tok/s`):** Bandwidth-scaled to `~400 tok/s` per 2× H100 replica → **125 base / 150 provisioned replicas (300 H100 GPUs)** with 20% headroom, costing **`~$5.40–$7.70 / 1M output tokens`** at `$3.81–$3.94 /GPU/hr` on-demand.
-  * **Architecture & alerts:** Prefix-aware L7 routing, autoscaling on KV usage (`>75%`) and waiting queue depth (`>8`), and paging alerts on `ttft_p99 > 1.4 s`, `kv_cache_usage_perc > 90%`, `num_preemptions_total > 5/min`, and `prefix_cache_hit_rate < 60%`.
+  * **Target load:** 100× single-T4 throughput (`~43,000 output tok/s`, `~530 req/s`), `max_model_len = 2,816`, `p99 TTFT <= 1.5 s`.
+  * **Per-replica design:** **2× H100 80 GB SXM (`TP=2` over NVLink)** with **FP8 weights (`70.6 GB`) + FP8 KV cache (`160 KiB/tok`)**, leaving `~59 GB` for KV (`~360k` tokens → `128` worst-case full sequences, **480–1,200** with prefix caching). Two alternatives flagged to benchmark before procurement: **1× H200 (141 GB, 4.8 TB/s)** (~35% better per dollar) and **INT4 on 1× H100** (subject to `dev_acc >= baseline − 0.04`).
+  * **Fleet sizing & cost:** Roofline step time `12.9 ms` at `B=64` → assuming 25% Hopper efficiency and 10% TP overhead yields **`1,100 tok/s` per replica** (`TPOT ~57 ms`) → **40 base / 48 provisioned replicas = 96 H100s (12 nodes)** with 20% headroom (or ~96 replicas / 192 GPUs at T4-like 12% efficiency). At `$3.92/GPU-hr` (`$7.84/hr` per replica), cost is **`~$2.0 / 1M` output tokens at full load** (`~$2.8 / 1M` at 70% utilization; `~$375/hr` / `~$275k/month` fleet).
+  * **Architecture & SLOs:** Least-loaded routing by queue depth and KV usage (each replica caches the `0.22 GB` global system prompt locally to avoid hotspotting; prefix affinity reserved for per-tenant/multi-turn prefixes), autoscaling on waiting requests/KV/TPOT with warm pools, no P/D split initially while prefix hit rate >85%, and alerts on `TTFT p99` (`>1.2 s` warn / `>1.5 s` page), `TPOT p50` (`>70 ms` / `>100 ms`), waiting queue (`>8` / `>32`), KV usage (`>85%` / `>95%`), preemptions (`>1/min` / `>10/min`), and prefix hit rate (`<80%` / `<50%`).
 * **Incident Drill (`p99 TTFT` Tripled After Deploy, GPU Utilization Looks Normal):**
-  * **Root cause pattern:** GPU utilization stays 90%+ during wasted work—most commonly **prefix-cache busting** (dynamic timestamp/ID injected into the system prompt or prefix-unaware routing), scheduler head-of-line blocking, or silent KV preemptions.
-  * **Playbook:** Check `vllm:prefix_cache_hit_rate`, `vllm:time_in_queue_seconds` vs. `vllm:request_prefill_time_seconds`, and `vllm:num_preemptions_total` in the first 5 minutes → roll back the deploy / shed excess load (`429`) → enforce CI canary latency + prefix-hit-rate gates.
+  * **Ranked hypotheses:** (1) Prefix-cache bust (dynamic field/template change forcing redundant 1.4k-token prefills), (2) Cold or reduced-capacity replicas during rollout (unwarmed CUDA graphs / Triton JIT), (3) Scheduler flag regression, (4) KV squeeze and preemptions, (5) Kernel/graph fallback.
+  * **Response & prevention:** Diff the deploy and inspect `prefix_cache_hit_rate`, queue vs. prefill histograms, TPOT, and per-replica TTFT → freeze rollout and roll back (plus gateway `429` load shedding if queued) → prevent with a 1,000-request canary replay gate, golden-hash prefix contract test, warmup-gated readiness probes, and progressive rollouts (`5% → 25% → 100%`).
 
 ---
 
 ## 6. How to Reproduce (Kaggle)
 
-1. Upload `llm-inference-sprint-2026-final.ipynb` to Kaggle with **Accelerator → GPU T4 ×2** and **Internet → On**.
+1. Upload the notebook to Kaggle with **Accelerator → GPU T4 ×2** and **Internet → On**.
 2. Attach dataset `natnaelyohanes/llm-inference-sprint-2026-data`.
-3. In **Section 3**, leave `USE_AWQ = False` for guaranteed-accuracy FP16 `TP=2` (`20.90×`) or set `USE_AWQ = True` for AWQ `DP=2` (`25.60×`).
-4. Click **Save & Run All** to execute Sections 0–3 end-to-end and generate `submission.csv`.
+3. In **Section 3**, keep the **FP16 `TP=2`** cell (`20.90×`) if you want guaranteed accuracy, or run the **AWQ `DP=2`** cell (`25.60×`) below it to overwrite `submission.csv` with the faster quantized run.
+4. Click **Save & Run All** to execute end-to-end and generate `submission.csv`.
